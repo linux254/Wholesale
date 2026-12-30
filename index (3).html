@@ -1,0 +1,260 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Wholesale manager</title>
+<style>
+:root{--bg:#f3f6f4;--card:#fff;--fg:#12231c;--mute:#5a6b63;--line:#d5dfd9;--acc:#0b6b4f;--bad:#b3261e}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.45 system-ui,sans-serif}
+main{max-width:640px;margin:auto;padding:14px 14px 40px;display:grid;gap:12px;grid-template-columns:minmax(0,1fr)}
+h1{font-size:22px;margin:0}h2{font-size:17px;margin:0}
+.card{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:14px;display:grid;gap:10px;min-width:0}
+.row{display:flex;justify-content:space-between;gap:10px;border-top:1px solid var(--line);padding-top:8px}
+.row>div:first-child{min-width:0;overflow-wrap:anywhere}.row>div:last-child{text-align:right}
+.mute{color:var(--mute);font-size:13px}.bad{color:var(--bad)}.big{font-size:28px;font-weight:700}
+label{display:grid;gap:3px;font-size:13px;color:var(--mute)}
+input,select{font:16px system-ui;padding:10px;border:1px solid var(--line);border-radius:8px;width:100%;background:#fff;color:var(--fg)}
+button{font:600 15px system-ui;padding:10px 13px;border-radius:8px;border:1px solid var(--acc);background:var(--acc);color:#fff}
+button.ghost{background:#fff;color:var(--acc)}
+nav{display:flex;gap:6px;overflow-x:auto}nav button{white-space:nowrap}
+#msg{position:sticky;top:0;background:#fff3cd;border-radius:8px;padding:8px 12px}#msg:empty{display:none}
+#receipt{display:none}
+@media print{
+ main{display:none}
+ #receipt{display:block;width:72mm;font:12px/1.35 monospace;color:#000;background:#fff}
+ #receipt table{width:100%;border-collapse:collapse}#receipt td{vertical-align:top}#receipt td:last-child{text-align:right}
+ #receipt hr{border:0;border-top:1px dashed #000}#receipt .c{text-align:center}
+ @page{margin:3mm}
+}
+</style>
+</head>
+<body>
+<main><div id="msg" role="status"></div><div id="app" style="display:grid;gap:12px"><div class="card">Loading…</div></div></main>
+<div id="receipt"></div>
+
+<script type="module">
+import {initializeApp} from "https://www.gstatic.com/firebasejs/10.12.2/firebase-app.js";
+import {getAuth,onAuthStateChanged,signInWithEmailAndPassword,signOut,createUserWithEmailAndPassword} from "https://www.gstatic.com/firebasejs/10.12.2/firebase-auth.js";
+import {initializeFirestore,persistentLocalCache,collection,doc,query,where,onSnapshot,setDoc,updateDoc,deleteDoc,writeBatch,increment} from "https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js";
+
+/* ===== PASTE YOUR FIREBASE CONFIG HERE ===== */
+const firebaseConfig = {
+  apiKey: "PASTE",
+  authDomain: "PASTE",
+  projectId: "PASTE",
+  appId: "PASTE"
+};
+/* =========================================== */
+
+const $=id=>document.getElementById(id);
+const esc=s=>String(s??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+const ksh=n=>"KSh "+(Math.round((n||0)*100)/100).toLocaleString("en-KE");
+const day=(d=new Date())=>d.getFullYear()+"-"+String(d.getMonth()+1).padStart(2,"0")+"-"+String(d.getDate()).padStart(2,"0");
+const say=m=>$("msg").textContent=m;
+const fail=e=>say("Not done: "+(e.code||e.message));
+
+if(firebaseConfig.apiKey==="PASTE"){
+  $("app").innerHTML='<div class="card"><h2>Setup needed</h2>Paste your Firebase config into index.html, then reload. Follow the setup steps you were given.</div>';
+  throw new Error("no config");
+}
+const app=initializeApp(firebaseConfig), auth=getAuth(app);
+const db=initializeFirestore(app,{localCache:persistentLocalCache()});
+
+let me=null,tab="sell",cart=[],subs=[],edit=null,from=day(),last=null;
+let D={products:{},costs:{},sales:{},credit:{},payments:{},expenses:{},users:{},shop:{}};
+let periodUnsubs=[];
+const admin=()=>me?.role==="admin";
+const list=o=>Object.entries(o).map(([id,v])=>({id,...v}));
+
+function watch(ref,key,bucket=subs){
+  bucket.push(onSnapshot(ref,s=>{D[key]={};s.docs.forEach(d=>D[key][d.id]=d.data());draw()},fail));
+}
+const scoped=(name,...f)=>query(collection(db,name),...f,...(admin()?[]:[where("uid","==",me.uid)]));
+function watchPeriod(){
+  periodUnsubs.forEach(u=>u());periodUnsubs=[];D.sales={};D.expenses={};
+  // staff see today's sales only; admin picks the period
+  if(admin()){
+    watch(query(collection(db,"sales"),where("day",">=",from)),"sales",periodUnsubs);
+    watch(query(collection(db,"expenses"),where("day",">=",from)),"expenses",periodUnsubs);
+  }else watch(scoped("sales",where("day","==",day())),"sales",periodUnsubs);
+}
+
+onAuthStateChanged(auth,user=>{
+  [...subs,...periodUnsubs].forEach(u=>u());subs=[];periodUnsubs=[];me=null;cart=[];last=null;from=day();tab="sell";
+  D={products:{},costs:{},sales:{},credit:{},payments:{},expenses:{},users:{},shop:{}};
+  $("receipt").innerHTML="";
+  if(!user)return loginScreen();
+  subs.push(onSnapshot(doc(db,"users",user.uid),s=>{
+    const u=s.data();
+    if(!u||!u.active){$("app").innerHTML='<div class="card">This account has no access. Ask the admin.<button id="out">Sign out</button></div>';return}
+    const first=!me;me={...u,uid:user.uid};
+    if(first){
+      watch(collection(db,"products"),"products");
+      watch(collection(db,"settings"),"shop");
+      watch(scoped("sales",where("pay","==","Credit")),"credit");
+      watch(scoped("payments"),"payments");
+      if(admin()){watch(collection(db,"costs"),"costs");watch(collection(db,"users"),"users")}
+      watchPeriod();
+    }
+    draw();
+  },fail));
+});
+
+function loginScreen(){
+  $("app").innerHTML=`<form class="card" data-f="login"><h1>Sign in</h1>
+  <label>Email<input id="email" type="email" required autocomplete="username"></label>
+  <label>Password<input id="pass" type="password" required autocomplete="current-password"></label><button>Sign in</button></form>`;
+}
+
+const field=(l,id,type="text",extra="")=>`<label>${l}<input id="${id}" type="${type}" ${type==="number"?'step="any" min="0"':""} ${extra}></label>`;
+const total=()=>cart.reduce((s,c)=>s+c.qty*c.price,0);
+function balances(){
+  const m={};
+  const get=(who,uid)=>{const k=who.trim().toLowerCase()+"|"+uid;return m[k]??={who,uid,bal:0}};
+  list(D.credit).forEach(s=>get(s.who,s.uid).bal+=s.total);
+  list(D.payments).forEach(p=>get(p.who,p.uid).bal-=p.amount);
+  return Object.values(m).filter(x=>x.bal>0.5);
+}
+const saleRow=s=>`<div class="row"><div>${esc(s.no)} · ${esc(s.who||"Walk-in")}<div class="mute">${esc(s.day)} ${new Date(s.ts).toLocaleTimeString("en-KE",{hour:"2-digit",minute:"2-digit"})} · ${esc(s.pay)} · ${esc(s.by)}</div></div>
+<div>${ksh(s.total)}<br><button class="ghost" data-print="${s.id}">Print</button>${admin()?` <button class="ghost" data-void="${s.id}">Void</button>`:""}</div></div>`;
+
+const views={
+sell(){
+  const ps=list(D.products).sort((a,b)=>a.name.localeCompare(b.name));
+  return `<form class="card" data-f="add"><h2>New sale</h2>
+  <label>Product<select id="p">${ps.map(p=>`<option value="${p.id}">${esc(p.name)} · ${ksh(p.price)} · ${p.stock} left</option>`).join("")}</select></label>
+  ${field("Quantity","q","number",'value="1" required')}<button>Add to receipt</button></form>
+  <form class="card" data-f="checkout"><h2>Receipt</h2>
+  ${cart.map((c,i)=>`<div class="row"><div>${esc(c.name)}<div class="mute">${c.qty} × ${ksh(c.price)}</div></div><div>${ksh(c.qty*c.price)}<br><button type="button" class="ghost" data-rm="${i}">Remove</button></div></div>`).join("")||'<div class="mute">No items yet.</div>'}
+  <div class="big">${ksh(total())}</div>
+  <label>Paid by<select id="pay"><option>Cash</option><option>M-Pesa</option><option>Bank</option><option>Credit</option></select></label>
+  ${field("Customer name (required for credit)","who")}${field("M-Pesa / bank reference","ref")}<button>Complete sale</button>
+  ${last?'<button type="button" class="ghost" data-print="last">Print last receipt</button>':""}</form>`;
+},
+sales(){
+  const s=list(D.sales).sort((a,b)=>b.ts-a.ts);
+  return `<div class="card"><h2>${admin()?"Sales":"My sales today"}</h2><div class="big">${ksh(s.reduce((t,x)=>t+x.total,0))}</div>${s.slice(0,200).map(saleRow).join("")||'<div class="mute">No sales yet.</div>'}</div>`;
+},
+debts(){
+  const b=balances();
+  return `<div class="card"><h2>${admin()?"All debts":"My customers' debts"}</h2>${b.map(x=>`<div class="row"><div>${esc(x.who)}${admin()?`<div class="mute">${esc(D.users[x.uid]?.name)}</div>`:""}</div><div>${ksh(x.bal)}</div></div>`).join("")||'<div class="mute">No debts.</div>'}</div>
+  <form class="card" data-f="payment"><h2>Record payment</h2><label>Customer<select id="d">${b.filter(x=>x.uid===me.uid).map(x=>`<option value="${esc(x.who)}">${esc(x.who)} · ${ksh(x.bal)}</option>`).join("")}</select></label>${field("Amount","amt","number","required")}<button>Save payment</button>
+  <div class="mute">Each payment is recorded by the person who made the credit sale.</div></form>`;
+},
+overview(){
+  const s=list(D.sales),sales=s.reduce((t,x)=>t+x.total,0);
+  const cost=s.reduce((t,x)=>t+x.items.reduce((a,i)=>a+i.qty*(D.costs[i.id]?.cost||0),0),0);
+  const exp=list(D.expenses).reduce((t,x)=>t+x.amount,0);
+  const staff={};s.forEach(x=>staff[x.by]=(staff[x.by]||0)+x.total);
+  const pays={};s.forEach(x=>pays[x.pay]=(pays[x.pay]||0)+x.total);
+  const rows=o=>Object.entries(o).map(([k,v])=>`<div class="row"><div>${esc(k)}</div><div>${ksh(v)}</div></div>`).join("")||'<div class="mute">Nothing yet.</div>';
+  const low=list(D.products).filter(p=>p.stock<=p.low);
+  return `<div class="card">${field("Show from date","from","date",`value="${from}"`)}
+  ${rows({"Sales":sales,"Cost of goods":cost,"Expenses":exp,"Profit":sales-cost-exp,"Debts outstanding":balances().reduce((t,x)=>t+x.bal,0)})}</div>
+  <div class="card"><h2>By user</h2>${rows(staff)}</div><div class="card"><h2>By payment</h2>${rows(pays)}</div>
+  ${low.length?`<div class="card"><h2>Low stock</h2>${low.map(p=>`<div class="row"><div>${esc(p.name)}</div><div class="bad">${p.stock}</div></div>`).join("")}</div>`:""}
+  <form class="card" data-f="expense"><h2>Add expense</h2>${field("What for","ew","text","required")}${field("Amount","ea","number","required")}<button>Save expense</button></form>`;
+},
+stock(){
+  const p=edit?D.products[edit]:null;
+  return `<form class="card" data-f="product"><h2>${p?"Edit product":"Add product"}</h2>
+  ${field("Name (include unit, e.g. Sugar 50kg bag)","n","text",`required value="${esc(p?.name)}"`)}
+  ${field("Buying price","c","number",`required value="${D.costs[edit]?.cost??""}"`)}${field("Selling price","s","number",`required value="${p?.price??""}"`)}
+  ${field(p?"Add new stock":"Quantity in stock","k","number",p?'value="0"':"required")}${field("Low stock warning at","lw","number",`value="${p?.low??5}"`)}
+  <button>Save</button>${p?'<button type="button" class="ghost" data-cancel="1">Cancel</button>':""}</form>
+  <div class="card">${list(D.products).sort((a,b)=>a.name.localeCompare(b.name)).map(x=>`<div class="row"><div>${esc(x.name)}<div class="mute">${ksh(x.price)}</div></div><div>${x.stock} left<br><button class="ghost" data-edit="${x.id}">Edit</button></div></div>`).join("")||'<div class="mute">No products.</div>'}</div>`;
+},
+users(){
+  const s=D.shop.shop||{};
+  return `<form class="card" data-f="user"><h2>Add user account</h2>${field("Name","un","text","required")}${field("Email","ue","email",'required autocomplete="off"')}${field("Password (6+ characters)","up","password",'required minlength="6" autocomplete="new-password"')}<button>Create account</button></form>
+  <div class="card">${list(D.users).map(u=>`<div class="row"><div>${esc(u.name)}<div class="mute">${esc(u.role)} · ${u.active?"active":"blocked"}</div></div><div>${u.id===me.uid?"You":`<button class="ghost" data-toggle="${u.id}">${u.active?"Block":"Unblock"}</button>`}</div></div>`).join("")}</div>
+  <form class="card" data-f="shop"><h2>Receipt details</h2>${field("Business name","bn","text",`required value="${esc(s.name)}"`)}${field("Phone","bp","text",`value="${esc(s.phone)}"`)}${field("Address","ba","text",`value="${esc(s.address)}"`)}${field("Footer message","bf","text",`value="${esc(s.footer??"Thank you!")}"`)}<button>Save</button></form>`;
+}};
+
+function draw(){
+  if(!me)return;
+  const keep={},active=document.activeElement?.id;
+  if($("app").dataset.view===tab+edit)$("app").querySelectorAll("input,select").forEach(x=>keep[x.id]=x.value);
+  const tabs=[["sell","Sell"],["sales","Sales"],["debts","Debts"],...(admin()?[["overview","Overview"],["stock","Stock"],["users","Users"]]:[])];
+  $("app").innerHTML=`<div><h1>${esc(D.shop.shop?.name||"Wholesale manager")}</h1><div class="mute">${esc(me.name)} (${esc(me.role)})${navigator.onLine?"":" · offline"} <button class="ghost" id="out">Sign out</button></div></div>
+  <nav>${tabs.map(([k,l])=>`<button class="${k===tab?"":"ghost"}" data-tab="${k}">${l}</button>`).join("")}</nav>${views[tab]()}`;
+  $("app").dataset.view=tab+edit;
+  for(const id in keep){const x=$(id);if(x&&keep[id])x.value=keep[id]}
+  if(active)$(active)?.focus();
+}
+
+function printSale(s){
+  const shop=D.shop.shop||{};
+  $("receipt").innerHTML=`<div class="c"><b>${esc(shop.name||"Receipt")}</b><br>${esc(shop.address)}<br>${esc(shop.phone)}</div><hr>
+  Receipt: ${esc(s.no)}<br>Date: ${new Date(s.ts).toLocaleString("en-KE")}<br>Served by: ${esc(s.by)}<br>Customer: ${esc(s.who||"Walk-in")}<hr>
+  <table>${s.items.map(i=>`<tr><td>${esc(i.name)}<br>${i.qty} x ${i.price}</td><td>${(i.qty*i.price).toFixed(2)}</td></tr>`).join("")}</table><hr>
+  <table><tr><td><b>TOTAL</b></td><td><b>${ksh(s.total)}</b></td></tr><tr><td>Paid by</td><td>${esc(s.pay)} ${esc(s.ref)}</td></tr></table><hr><div class="c">${esc(shop.footer)}</div>`;
+  window.print();
+}
+
+document.addEventListener("click",e=>{
+  const b=e.target.closest("button");if(!b)return;const d=b.dataset;
+  if(b.id==="out")return signOut(auth);
+  if(d.tab){tab=d.tab;edit=null;say("");draw()}
+  if(d.rm!==undefined){cart.splice(+d.rm,1);draw()}
+  if(d.edit){edit=d.edit;draw();scrollTo(0,0)}
+  if(d.cancel){edit=null;draw()}
+  if(d.print)printSale(d.print==="last"?last:{id:d.print,...D.sales[d.print]});
+  if(d.toggle)updateDoc(doc(db,"users",d.toggle),{active:!D.users[d.toggle].active}).catch(fail);
+  if(d.void&&confirm("Void this sale and return the goods to stock?")){
+    const s=D.sales[d.void],w=writeBatch(db);
+    s.items.filter(i=>D.products[i.id]).forEach(i=>w.update(doc(db,"products",i.id),{stock:increment(i.qty)}));
+    w.delete(doc(db,"sales",d.void));w.commit().catch(fail);
+  }
+});
+document.addEventListener("change",e=>{if(e.target.id==="from"&&e.target.value){from=e.target.value;watchPeriod();draw()}});
+
+document.addEventListener("submit",async e=>{
+  e.preventDefault();say("");
+  const f=e.target.dataset.f,v=id=>($(id)?.value||"").trim(),n=id=>Number(v(id))||0;
+  const reset=()=>{$("app").dataset.view="";draw()};
+  try{
+    if(f==="login")await signInWithEmailAndPassword(auth,v("email"),$("pass").value);
+    if(f==="add"){
+      const id=v("p"),p=D.products[id],qty=n("q");if(!p||qty<=0)return say("Choose a product and quantity.");
+      const c=cart.find(x=>x.id===id),had=c?c.qty:0;
+      if(had+qty>p.stock)return say("Only "+p.stock+" in stock.");
+      if(c)c.qty+=qty;else cart.push({id,name:p.name,price:p.price,qty});draw();
+    }
+    if(f==="checkout"){
+      if(!cart.length)return say("Add at least one item.");
+      const pay=v("pay"),who=v("who");if(pay==="Credit"&&!who)return say("Enter the customer name.");
+      const short=cart.find(c=>c.qty>(D.products[c.id]?.stock??0));if(short)return say("Not enough stock for "+short.name);
+      const ref=doc(collection(db,"sales"));
+      const s={uid:me.uid,by:me.name,no:ref.id.slice(0,8).toUpperCase(),ts:Date.now(),day:day(),items:cart,total:total(),pay,who,ref:v("ref")};
+      const w=writeBatch(db);w.set(ref,s);
+      cart.forEach(c=>w.update(doc(db,"products",c.id),{stock:increment(-c.qty)}));
+      w.commit().catch(err=>say("Sale "+s.no+" was REJECTED. Check stock and enter it again. ("+err.code+")"));
+      last={id:ref.id,...s};cart=[];reset();say("Sale "+s.no+" saved. Tap Print last receipt.");
+    }
+    if(f==="payment"){
+      if(!v("d")||n("amt")<=0)return say("Choose a customer and amount.");
+      setDoc(doc(collection(db,"payments")),{uid:me.uid,who:v("d"),amount:n("amt"),ts:Date.now(),day:day()}).catch(fail);reset();
+    }
+    if(f==="expense"){setDoc(doc(collection(db,"expenses")),{what:v("ew"),amount:n("ea"),day:day()}).catch(fail);reset()}
+    if(f==="product"){
+      const ref=edit?doc(db,"products",edit):doc(collection(db,"products")),w=writeBatch(db);
+      const data={name:v("n"),price:n("s"),low:n("lw")};
+      if(edit)w.update(ref,{...data,stock:increment(n("k"))});else w.set(ref,{...data,stock:n("k")});
+      w.set(doc(db,"costs",ref.id),{cost:n("c")});w.commit().catch(fail);edit=null;reset();
+    }
+    if(f==="user"){
+      // a second app instance keeps the admin signed in
+      const second=getAuth(initializeApp(firebaseConfig,"new-"+Date.now()));
+      const name=v("un"),c=await createUserWithEmailAndPassword(second,v("ue"),$("up").value);
+      await setDoc(doc(db,"users",c.user.uid),{name,role:"staff",active:true});
+      await signOut(second);reset();say("Account created for "+name);
+    }
+    if(f==="shop"){await setDoc(doc(db,"settings","shop"),{name:v("bn"),phone:v("bp"),address:v("ba"),footer:v("bf")});say("Saved.")}
+  }catch(err){fail(err)}
+});
+</script>
+</body>
+</html>
